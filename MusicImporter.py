@@ -4,7 +4,7 @@
 Music Importer v17 (macOS)
 Batch music conversion, metadata/artwork staging, editable split preview, single-pass batch splitting, metadata/artwork staging, direct Apple Music import, and cancellable task control.
 Original source files are never modified.
-Dependencies: FFmpeg, Python 3, Mutagen (pip install mutagen)
+Dependencies: FFmpeg, Python 3, Mutagen (pip install mutagen); optional Demucs for AI vocal separation (pip install demucs)
 """
 
 import os
@@ -99,8 +99,8 @@ def find_ffmpeg():
         logger.info("Checking FFmpeg candidate: %s", candidate)
         if candidate == "ffmpeg":
             try:
-                subprocess.run([candidate, "-version"], capture_output=True, text=True, check=True, timeout=10)
-                resolved = subprocess.run(["which", candidate], capture_output=True, text=True, timeout=5).stdout.strip() or candidate
+                subprocess.run([candidate, "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=10)
+                resolved = subprocess.run(["which", candidate], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip() or candidate
                 logger.info("FFmpeg selected from PATH: %s (resolved=%s)", candidate, resolved)
                 return candidate
             except Exception as exc:
@@ -544,6 +544,30 @@ def safe_component(text, fallback):
     return text[:160] or fallback
 
 
+def _cue_name_key(name):
+    """Normalize CUE/audio filenames for tolerant matching across punctuation and spacing variants.
+
+    Example: 'Slam Dunk - Best Collection.ape' and 'Slam.Dunk.-.Best.Collection.ape'
+    are treated as the same reference. Unicode NFKC also normalizes full-width forms.
+    """
+    value = P(str(name or "")).name
+    value = unicodedata.normalize("NFKC", value).casefold()
+    # Keep only letters/digits; ignore spaces, dots, dashes, brackets and other punctuation.
+    return "".join(ch for ch in value if ch.isalnum())
+
+
+def _cue_names_match(left, right):
+    """Compare CUE references and audio filenames using exact or normalized names."""
+    left_name = P(str(left or "")).name
+    right_name = P(str(right or "")).name
+    if left_name.casefold() == right_name.casefold():
+        return True
+    if _cue_name_key(left_name) == _cue_name_key(right_name):
+        return True
+    # Also allow normalized stem matching when extensions differ (e.g. a CUE says WAVE
+    # but the actual source is APE/FLAC). The parser's FILE type is not authoritative.
+    return _cue_name_key(P(left_name).stem) == _cue_name_key(P(right_name).stem)
+
 
 def _decode_cue_text(path):
     """Decode CUE text using strict, common encodings so Chinese tags are not silently corrupted."""
@@ -614,7 +638,7 @@ class MusicImporter:
         self.ffmpeg = find_ffmpeg()
         if self.ffmpeg:
             try:
-                probe = subprocess.run([self.ffmpeg, "-hide_banner", "-version"], capture_output=True, text=True, timeout=15)
+                probe = subprocess.run([self.ffmpeg, "-hide_banner", "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                 logging.getLogger("MusicImporter").info("FFmpeg version/build output:\n%s", (probe.stdout or probe.stderr)[:12000])
                 logging.getLogger("MusicImporter").info("FFmpeg version probe exit code=%s", probe.returncode)
             except Exception:
@@ -768,15 +792,33 @@ class MusicImporter:
         self.settings_summary.pack(fill="x", pady=(0, 8))
         action_row = tk.Frame(controls_inner, bg=c["panel"])
         action_row.pack(fill="x")
-        self.split_button = ttk.Button(action_row, text="拆分歌曲", command=lambda: self.start_work("split"), style="Accent.TButton")
-        self.split_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.split_convert_button = ttk.Button(action_row, text="拆分并转换", command=lambda: self.start_work("split_convert"), style="Accent.TButton")
-        self.split_convert_button.pack(side="left", fill="x", expand=True, padx=6)
-        self.convert_button = ttk.Button(action_row, text="格式转换", command=lambda: self.start_work("convert"), style="Accent.TButton")
-        self.convert_button.pack(side="left", fill="x", expand=True, padx=6)
-        self.action_buttons.extend([self.split_button, self.split_convert_button, self.convert_button, self.lyrics_match_button])
-        self.stop_button = ttk.Button(action_row, text="停止任务", command=self.stop_work, state="disabled", style="Danger.TButton")
-        self.stop_button.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        # Keep configuration on the left and execution controls on the right.
+        # The expanding space between the two groups balances the full-width row.
+        mode_group = tk.Frame(action_row, bg=c["panel"])
+        mode_group.pack(side="left")
+        tk.Label(mode_group, text="处理模式", bg=c["panel"], fg=c["text"], font=(font_ui, 9, "bold")).pack(side="left", padx=(0, 8))
+        self.task_mode_var = tk.StringVar(value="格式转换")
+        self.task_mode_combo = ttk.Combobox(mode_group, textvariable=self.task_mode_var, state="readonly", width=16,
+            values=("拆分歌曲", "拆分并转换", "格式转换"))
+        self.task_mode_combo.pack(side="left", padx=(0, 10))
+        self.task_mode_combo.bind("<<ComboboxSelected>>", self._on_task_mode_changed)
+        self.separate_vocals_var = tk.BooleanVar(value=False)
+        self.separation_menu_button = ttk.Button(mode_group, text="分离选项  ▾", command=self.show_separation_menu, width=13)
+        self.action_group = tk.Frame(action_row, bg=c["panel"])
+        self.action_group.pack(side="right")
+        self.stop_button = ttk.Button(self.action_group, text="停止任务", command=self.stop_work, state="disabled", style="Danger.TButton")
+        self.stop_button.pack(side="right")
+        self.start_button = ttk.Button(self.action_group, text="开始处理", command=self._start_selected_task, style="Accent.TButton", width=12)
+        self.start_button.pack(side="right", padx=(0, 8))
+        self.action_buttons.extend([self.start_button, self.lyrics_match_button])
+        self.separation_menu = tk.Menu(self.separation_menu_button, tearoff=0, bg=c["panel"], fg=c["text"],
+            activebackground=c["panel2"], activeforeground=c["text"], font=(self.font_ui, 10), relief="flat", borderwidth=1)
+        self.separation_menu.add_checkbutton(label="转换时分离人声 / 伴奏", variable=self.separate_vocals_var,
+            command=self._update_settings_summary)
+        self.separation_menu.add_separator()
+        self.demucs_menu_index = self.separation_menu.index("end") + 1
+        self.separation_menu.add_command(label="安装 / 更新 Demucs…", command=self.install_demucs_dependency)
+        self._on_task_mode_changed()
         # Apple Music auto-add is a secondary preference, housed in the output settings menu.
         self._update_settings_summary()
 
@@ -795,6 +837,186 @@ class MusicImporter:
         self.progress_fill.place(x=0, y=0, relheight=1, width=0)
         self.progress = self._ProgressAdapter(self, progress_track, self.progress_fill)
 
+    def show_separation_menu(self):
+        if self.busy:
+            return
+        self.separation_menu.tk_popup(self.separation_menu_button.winfo_rootx(),
+            self.separation_menu_button.winfo_rooty() + self.separation_menu_button.winfo_height())
+
+    def _set_demucs_menu_state(self, state):
+        try:
+            self.separation_menu.entryconfigure(self.demucs_menu_index, state=state)
+        except Exception:
+            pass
+
+    def install_demucs_dependency(self):
+        if self.busy:
+            messagebox.showinfo("任务进行中", "请等当前任务结束后再安装 Demucs。")
+            return
+        self.busy = True
+        self.cancel_requested.clear()
+        for button in self.action_buttons:
+            button.configure(state="disabled")
+        self.task_mode_combo.configure(state="disabled")
+        self._set_demucs_menu_state("disabled")
+        self.stop_button.configure(state="normal")
+        self.set_status("正在安装 / 更新 Demucs 及依赖，请稍候…")
+        def worker():
+            try:
+                proc = self._run_cancellable_process(
+                    [sys.executable, "-m", "pip", "install", "--upgrade", "demucs"], timeout=60 * 60
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError((proc.stderr or proc.stdout or "pip 安装失败")[-3000:])
+                message = "Demucs 安装完成。现在可在“分离选项”中启用人声 / 伴奏分离。"
+                error = False
+            except Exception as exc:
+                message, error = str(exc), True
+            def finish():
+                self.busy = False
+                self.task_mode_combo.configure(state="readonly")
+                self._set_demucs_menu_state("normal")
+                for button in self.action_buttons:
+                    button.configure(state="normal")
+                self.stop_button.configure(state="disabled")
+                self.cancel_requested.clear()
+                self.set_status("Demucs 安装失败" if error else "Demucs 已就绪")
+                if not self.closing_requested:
+                    (messagebox.showerror if error else messagebox.showinfo)("Demucs", message)
+            self.root.after(0, finish)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_vocal_separation(self):
+        """Open the local AI vocal/instrumental separation workflow (Demucs)."""
+        if self.busy:
+            messagebox.showinfo("任务进行中", "请等当前任务结束后再进行人声 / 伴奏分离。")
+            return
+        win = tk.Toplevel(self.root)
+        c = self._prepare_popup(win, "人声 / 伴奏分离", "760x570")
+        body = self._popup_body(win, 18)
+        tk.Label(body, text="AI 人声 / 伴奏分离", bg=c["bg"], fg=c["text"],
+                 font=(self.font_display, 18, "bold")).pack(anchor="w")
+        tk.Label(body, text="使用 Demucs 在本机处理音频，输出 vocals（人声）和 no_vocals（伴奏）。首次运行需要下载模型。",
+                 bg=c["bg"], fg=c["muted"], wraplength=700, justify="left").pack(anchor="w", pady=(6, 14))
+
+        list_frame = tk.Frame(body, bg=c["panel"], highlightbackground=c["line"], highlightthickness=1)
+        list_frame.pack(fill="both", expand=True)
+        files_box = tk.Listbox(list_frame, selectmode="extended", bg=c["input"], fg=c["text"],
+                               selectbackground="#176B80", relief="flat", highlightthickness=0,
+                               font=(self.font_ui, 10))
+        files_box.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=files_box.yview)
+        scroll.pack(side="right", fill="y")
+        files_box.configure(yscrollcommand=scroll.set)
+        selected_files = []
+
+        def add_files():
+            paths = filedialog.askopenfilenames(parent=win, title="选择需要分离的音频",
+                filetypes=[("音频文件", "*.flac *.wav *.ape *.aiff *.aif *.dsf *.dff *.wv *.mp3 *.m4a *.aac *.ogg *.opus"), ("所有文件", "*.*")])
+            for path in paths:
+                if path not in selected_files:
+                    selected_files.append(path)
+                    files_box.insert("end", P(path).name)
+
+        def remove_files():
+            indices = list(files_box.curselection())
+            for index in reversed(indices):
+                files_box.delete(index)
+                selected_files.pop(index)
+
+        file_actions = tk.Frame(body, bg=c["bg"])
+        file_actions.pack(fill="x", pady=(9, 8))
+        ttk.Button(file_actions, text="添加音频…", command=add_files).pack(side="left")
+        ttk.Button(file_actions, text="移除选中", command=remove_files).pack(side="left", padx=8)
+
+        output_var = tk.StringVar(value=str(P(self.output_dir) / "人声伴奏分离"))
+        out_row = tk.Frame(body, bg=c["bg"])
+        out_row.pack(fill="x", pady=(0, 8))
+        tk.Label(out_row, text="输出目录", bg=c["bg"], fg=c["text"], font=(self.font_ui, 10)).pack(side="left")
+        out_entry = ttk.Entry(out_row, textvariable=output_var)
+        out_entry.pack(side="left", fill="x", expand=True, padx=8)
+        def choose_output():
+            folder = filedialog.askdirectory(parent=win, title="选择分离结果保存位置", initialdir=output_var.get())
+            if folder:
+                output_var.set(folder)
+        ttk.Button(out_row, text="浏览…", command=choose_output).pack(side="right")
+
+        status_var = tk.StringVar(value="尚未开始")
+        tk.Label(body, textvariable=status_var, bg=c["bg"], fg=c["muted"], anchor="w").pack(fill="x", pady=(2, 8))
+        actions = tk.Frame(body, bg=c["bg"])
+        actions.pack(fill="x")
+        install_btn = ttk.Button(actions, text="安装 / 更新 Demucs", command=lambda: install_demucs())
+        install_btn.pack(side="left")
+        run_btn = ttk.Button(actions, text="开始分离", style="Accent.TButton", command=lambda: start_separation())
+        run_btn.pack(side="right")
+
+        def set_dialog_busy(value):
+            state = "disabled" if value else "normal"
+            for widget in (install_btn, run_btn):
+                widget.configure(state=state)
+            self.busy = value
+            self.cancel_requested.clear() if not value else None
+            for button in self.action_buttons:
+                button.configure(state=state)
+            self.stop_button.configure(state="normal" if value else "disabled")
+
+        def finish_dialog(message, error=False):
+            set_dialog_busy(False)
+            status_var.set("处理失败" if error else "处理完成")
+            if not self.closing_requested:
+                messagebox.showerror("人声 / 伴奏分离", message, parent=win) if error else messagebox.showinfo("人声 / 伴奏分离", message, parent=win)
+
+        def install_demucs():
+            if self.busy:
+                return
+            set_dialog_busy(True)
+            status_var.set("正在安装 Demucs 及其依赖，可能需要较长时间…")
+            def worker():
+                try:
+                    proc = self._run_cancellable_process([sys.executable, "-m", "pip", "install", "--upgrade", "demucs"], timeout=60*60)
+                    if proc.returncode != 0:
+                        raise RuntimeError((proc.stderr or proc.stdout or "pip 安装失败")[-3000:])
+                    self.root.after(0, lambda: finish_dialog("Demucs 安装完成。首次分离时还会下载 AI 模型。"))
+                except Exception as exc:
+                    self.root.after(0, lambda e=str(exc): finish_dialog(e, True))
+            threading.Thread(target=worker, daemon=True).start()
+
+        def start_separation():
+            if self.busy:
+                return
+            if not selected_files:
+                messagebox.showinfo("提示", "请先添加需要分离的音频。", parent=win)
+                return
+            output = output_var.get().strip()
+            if not output:
+                messagebox.showinfo("提示", "请先选择输出目录。", parent=win)
+                return
+            set_dialog_busy(True)
+            status_var.set("正在检查 Demucs…")
+            def worker():
+                try:
+                    check = subprocess.run([sys.executable, "-m", "demucs", "--help"], capture_output=True,
+                                           text=True, encoding="utf-8", errors="replace", timeout=30)
+                    if check.returncode != 0:
+                        raise RuntimeError("当前 Python 环境尚未安装 Demucs。请先点击“安装 / 更新 Demucs”。")
+                    P(output).expanduser().mkdir(parents=True, exist_ok=True)
+                    cmd = [sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                           "-o", str(P(output).expanduser())] + selected_files[:]
+                    self.root.after(0, lambda: status_var.set("AI 正在分离音频；首次运行会下载模型，请耐心等待…"))
+                    proc = self._run_cancellable_process(cmd, timeout=12*60*60)
+                    if proc.returncode != 0:
+                        raise RuntimeError((proc.stderr or proc.stdout or "Demucs 运行失败")[-3500:])
+                    result_root = P(output).expanduser() / "htdemucs"
+                    outputs = list(result_root.glob("*/vocals.wav")) + list(result_root.glob("*/no_vocals.wav"))
+                    if not outputs:
+                        raise RuntimeError("Demucs 已结束，但没有找到预期的人声 / 伴奏 WAV 文件。")
+                    self.root.after(0, lambda: finish_dialog(f"分离完成。\n生成文件数：{len(outputs)}\n保存位置：{result_root}"))
+                except InterruptedError:
+                    self.root.after(0, lambda: finish_dialog("任务已取消。"))
+                except Exception as exc:
+                    self.root.after(0, lambda e=str(exc): finish_dialog(e, True))
+            threading.Thread(target=worker, daemon=True).start()
+
     def _palette(self, mode):
         if mode == "Dark":
             return {"bg":"#17191D", "panel":"#22252B", "panel2":"#2C3037", "line":"#3A3F47",
@@ -809,21 +1031,34 @@ class MusicImporter:
         if os.name == "posix" and P("/System/Library").exists():
             try:
                 result = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
-                                       capture_output=True, text=True, timeout=2)
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
                 return "Dark" if "Dark" in result.stdout else "Light"
             except Exception:
                 return "Light"
         return "Light"
 
     def _prepare_popup(self, window, title, geometry, parent=None):
-        """Apply the same light/dark surface, typography, spacing and modal behavior to every custom popup."""
+        """Size and center all custom popups so controls are not clipped on small displays."""
         c = self.ui
         window.title(title)
-        window.geometry(geometry)
+        # Clamp requested popup dimensions to the available display area.  This
+        # prevents the bottom action row from disappearing behind the screen edge.
+        match = re.match(r"^(\d+)x(\d+)", geometry)
+        requested_w, requested_h = (int(match.group(1)), int(match.group(2))) if match else (640, 420)
+        try:
+            screen_w, screen_h = window.winfo_screenwidth(), window.winfo_screenheight()
+        except tk.TclError:
+            screen_w, screen_h = 1280, 800
+        width = min(requested_w, max(400, screen_w - 60))
+        height = min(requested_h, max(360, screen_h - 100))
+        x = max(20, (screen_w - width) // 2)
+        y = max(30, (screen_h - height) // 2)
+        window.geometry(f"{width}x{height}+{x}+{y}")
         window.configure(bg=c["bg"])
         window.transient(parent or self.root)
         try:
             window.resizable(True, True)
+            window.minsize(min(width, 360), min(height, 220))
         except tk.TclError:
             pass
         # Use shared popup styles; avoid standalone default Tk grey surfaces.
@@ -913,8 +1148,11 @@ class MusicImporter:
             return
         output = self.output_dir if getattr(self, "output_dir_customized", False) else "默认：~/Music/MusicImporter"
         import_state = "开启" if self.auto_import.get() else "关闭"
+        mode = getattr(self, "task_mode_var", None)
+        mode_text = mode.get() if mode else "格式转换"
+        separation = "开启" if mode_text == "格式转换" and getattr(self, "separate_vocals_var", None) and self.separate_vocals_var.get() else "关闭"
         self.settings_summary.configure(
-            text=f"当前设置  ·  输出格式：{self.output_format.get()}（{self._format_loss_label()}）  ·  输出位置：{output}  ·  Apple Music 自动加入：{import_state}"
+            text=f"本次任务：{mode_text}  ·  输出格式：{self.output_format.get()}（{self._format_loss_label()}）  ·  输出位置：{output}  ·  人声/伴奏分离：{separation}  ·  Apple Music 自动加入：{import_state}"
         )
 
     def set_status(self, text):
@@ -952,13 +1190,23 @@ class MusicImporter:
             )
             try:
                 cue_info = parse_cue_file(cue_path)
-                references = {P(name).name.lower() for name in cue_info.get("files", [])}
+                references = [P(name).name for name in cue_info.get("files", []) if name]
             except Exception:
-                references = set()
-            associated = [audio for audio in audio_paths if P(audio).name.lower() in references]
+                references = []
+            # Match references tolerant of punctuation/spacing/Unicode-width differences.
+            associated = [audio for audio in audio_paths
+                          if any(_cue_names_match(P(audio).name, ref) for ref in references)]
             if not associated:
-                same_stem = [audio for audio in audio_paths if P(audio).stem.lower() == P(cue_path).stem.lower()]
+                same_stem = [audio for audio in audio_paths
+                             if _cue_names_match(P(audio).stem, P(cue_path).stem)]
                 associated = same_stem
+            # When a CUE is explicitly selected alongside one album image, the FILE
+            # reference may have a legacy/incorrect name. Associate only if the folder
+            # contains exactly one selected audio candidate; never guess among several.
+            if not associated and len(audio_paths) == 1:
+                selected_audio = audio_paths[0]
+                if P(selected_audio).parent == P(cue_path).parent:
+                    associated = [selected_audio]
             if associated:
                 for audio in associated: self.cue_files[str(audio)] = cue_path
             else:
@@ -1022,7 +1270,20 @@ class MusicImporter:
         win = tk.Toplevel(self.root)
         self._prepare_popup(win, "歌名预处理预览", "760x440")
         body = self._popup_body(win, 12)
-        table = ttk.Treeview(body, columns=("filename", "old", "new", "track"), show="headings")
+
+        # Keep the action controls in a dedicated footer that never gets pushed
+        # below the window by Treeview's requested height (Treeview defaults to
+        # ten rows, which is too tall for this popup on scaled displays).
+        footer = ttk.Frame(body, style="Popup.TFrame")
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+
+        table_area = ttk.Frame(body, style="Popup.TFrame")
+        table_area.pack(side="top", fill="both", expand=True)
+
+        table = ttk.Treeview(
+            table_area, columns=("filename", "old", "new", "track"),
+            show="headings", height=5
+        )
         table.heading("filename", text="源文件名（不含路径）")
         table.heading("old", text="当前标签歌名")
         table.heading("new", text="清理后歌名")
@@ -1031,7 +1292,11 @@ class MusicImporter:
         table.column("old", width=200)
         table.column("new", width=200)
         table.column("track", width=70)
-        table.pack(fill="both", expand=True)
+        table.pack(side="left", fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(table_area, orient="vertical", command=table.yview)
+        scrollbar.pack(side="right", fill="y")
+        table.configure(yscrollcommand=scrollbar.set)
 
         proposals = {}
         changed = 0
@@ -1046,7 +1311,7 @@ class MusicImporter:
             if new != old or (not existing_track and extracted_track):
                 changed += 1
 
-        ttk.Label(body, text=f"{len(indices)} 首歌曲 · {changed} 首预计修改", style="PopupMuted.TLabel").pack(anchor="w", pady=(8, 0))
+        ttk.Label(footer, text=f"{len(indices)} 首歌曲 · {changed} 首预计修改", style="PopupMuted.TLabel").pack(anchor="w")
 
         def apply_changes():
             for idx, (new, track) in proposals.items():
@@ -1056,8 +1321,8 @@ class MusicImporter:
             self.refresh()
             win.destroy()
 
-        row = ttk.Frame(body, style="Popup.TFrame")
-        row.pack(fill="x", pady=(12, 0))
+        row = ttk.Frame(footer, style="Popup.TFrame")
+        row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="取消", command=win.destroy, style="Popup.TButton").pack(side="right", padx=(6, 0))
         ttk.Button(row, text="应用", command=apply_changes, style="PopupAccent.TButton").pack(side="right")
 
@@ -1383,14 +1648,23 @@ class MusicImporter:
         win = tk.Toplevel(self.root)
         self._prepare_popup(win, "拆分曲目预览", "860x500")
         body = self._popup_body(win, 12)
-        ttk.Label(body, text=f"{info.get('album','')}  ·  {len(tracks)} 首", style="PopupMuted.TLabel").pack(anchor="w", pady=(0, 8))
+        footer = ttk.Frame(body, style="Popup.TFrame")
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Label(footer, text=f"{info.get('album','')}  ·  {len(tracks)} 首 · 双击曲目或时间可编辑", style="PopupMuted.TLabel").pack(anchor="w")
+        action_row = ttk.Frame(footer, style="Popup.TFrame")
+        action_row.pack(fill="x", pady=(8, 0))
+        table_area = ttk.Frame(body, style="Popup.TFrame")
+        table_area.pack(side="top", fill="both", expand=True)
         cols=('number','title','artist','start','end','duration')
-        table=ttk.Treeview(body,columns=cols,show='headings',selectmode='browse')
+        table=ttk.Treeview(table_area,columns=cols,show='headings',selectmode='browse',height=6)
         labels={'number':'曲序','title':'歌曲名称','artist':'歌手','start':'开始时间','end':'结束时间','duration':'时长'}
         widths={'number':65,'title':300,'artist':180,'start':100,'end':100,'duration':90}
         for c in cols:
             table.heading(c,text=labels[c]); table.column(c,width=widths[c],anchor='w')
-        table.pack(fill='both',expand=True)
+        table.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(table_area, orient="vertical", command=table.yview)
+        scrollbar.pack(side="right", fill="y")
+        table.configure(yscrollcommand=scrollbar.set)
         def timefmt(v):
             v=float(v); m=int(v//60); sec=v-m*60
             return f"{m:02d}:{sec:05.2f}"
@@ -1399,7 +1673,6 @@ class MusicImporter:
             for i,t in enumerate(tracks):
                 table.insert('', 'end', iid=str(i), values=(t.get('track',i+1),t.get('title',''),t.get('artist',''),timefmt(t['start']),timefmt(t['end']),timefmt(t['end']-t['start'])))
         refill()
-        ttk.Label(body,text="双击曲目或时间可编辑",style="PopupMuted.TLabel").pack(anchor="w", pady=(6, 0))
         def edit_cell(event):
             row=table.identify_row(event.y); col=table.identify_column(event.x)
             if not row or col not in ('#1','#2','#3','#4','#5'): return
@@ -1437,9 +1710,8 @@ class MusicImporter:
             self.items[idx]['status']=f'已预览 {len(tracks)} 首'
             self.refresh(); win.destroy()
             self.set_status(f"拆分曲目已确认：{len(tracks)} 首；开始工作时将使用此预览")
-        row=ttk.Frame(body,style="Popup.TFrame"); row.pack(fill="x",pady=(12,0))
-        ttk.Button(row,text='取消',command=win.destroy,style="Popup.TButton").pack(side='right',padx=(6,0))
-        ttk.Button(row,text='确认',command=apply_preview,style="PopupAccent.TButton").pack(side='right')
+        ttk.Button(action_row,text='取消',command=win.destroy,style="Popup.TButton").pack(side='right',padx=(6,0))
+        ttk.Button(action_row,text='确认',command=apply_preview,style="PopupAccent.TButton").pack(side='right')
 
     def import_into_apple_music(self, files):
         """Import generated files directly into Music.app through AppleScript."""
@@ -1467,16 +1739,53 @@ class MusicImporter:
             if sidecar.exists(): cue = str(sidecar)
         if cue and P(cue).exists():
             info = parse_cue_file(cue)
-            source_names = {P(x).name.lower() for x in info.get("files", [])}
-            selected_name = P(audio).name.lower()
-            # CUE FILE references may point to a sibling audio source. If exactly one exists, use it.
-            if source_names and selected_name not in source_names:
-                found = [P(cue).parent / name for name in info.get("files", []) if (P(cue).parent / name).exists()]
+            source_names = [P(x).name for x in info.get("files", []) if x]
+            selected_name = P(audio).name
+            # CUE FILE references may point to a source file different from the
+            # audio item that caused this CUE to be associated (e.g. a CUE selected
+            # together with individual tracks, or a renamed/converted album image).
+            # Resolve the CUE's declared source robustly before declaring mismatch.
+            if source_names and not any(_cue_names_match(selected_name, declared) for declared in source_names):
+                cue_dir = P(cue).parent
+                declared_names = [P(name).name for name in info.get("files", []) if name]
+                found = []
+
+                # 1) Exact declared filename, case-insensitive (macOS/Linux-safe).
+                directory_files = [p for p in cue_dir.iterdir() if p.is_file()]
+                by_lower_name = {p.name.casefold(): p for p in directory_files}
+                for declared in declared_names:
+                    candidate = by_lower_name.get(declared.casefold())
+                    if candidate and candidate.suffix.lower() in SUPPORTED:
+                        found.append(candidate)
+                    else:
+                        # Filename punctuation and spacing vary between cue sheets and
+                        # downloaded album images; compare normalized names as a fallback.
+                        normalized_matches = [p for p in directory_files
+                                             if p.suffix.lower() in SUPPORTED
+                                             and _cue_names_match(p.name, declared)]
+                        if len(normalized_matches) == 1:
+                            found.append(normalized_matches[0])
+
+                # 2) If the declared source is absent but the CUE is a sidecar for
+                #    one unique audio file in this directory, use that unique file.
+                #    Never guess among multiple possible audio files.
+                found = list(dict.fromkeys(found))
+                if not found:
+                    local_audio = [p for p in directory_files if p.suffix.lower() in SUPPORTED]
+                    if len(local_audio) == 1:
+                        found = local_audio
+
                 if len(found) == 1:
                     audio = str(found[0])
                 else:
-                    raise ValueError(f"CUE 引用的音频与列表文件不匹配：{P(audio).name}")
-            tracks = [t for t in info["tracks"] if not t.get("file") or P(t["file"]).name.lower() == P(audio).name.lower()]
+                    declared_display = ", ".join(declared_names) or "(未指定)"
+                    raise ValueError(
+                        f"CUE 引用的音频无法唯一匹配。列表引用：{declared_display}；"
+                        f"当前选择：{P(audio).name}。请确认 CUE 与整轨音频在同一目录，"
+                        "且目录中没有多个候选音频。"
+                    )
+            tracks = [t for t in info["tracks"]
+                      if not t.get("file") or _cue_names_match(P(t["file"]).name, P(audio).name)]
             if not tracks: raise ValueError("CUE 没有包含所选音频对应的曲目")
             duration = self._audio_duration(audio)
             for i, track in enumerate(tracks):
@@ -1488,10 +1797,12 @@ class MusicImporter:
         logger = logging.getLogger("MusicImporter")
         logger.info("SILENCE DETECTION START | source=%s | command=%s", audio, shlex.join(silence_cmd))
         silence_started = time.monotonic()
-        proc = subprocess.run(silence_cmd, capture_output=True, text=True)
+        proc = self._run_cancellable_process(silence_cmd, timeout=6*60*60)
         logger.info("SILENCE DETECTION END | source=%s | exit=%s | elapsed=%.3f sec", audio, proc.returncode, time.monotonic() - silence_started)
         if proc.stderr:
             logger.info("SILENCE DETECTION STDERR (last 5000 chars):\n%s", proc.stderr[-5000:])
+        if proc.returncode != 0:
+            raise RuntimeError(f"静音检测失败：\n{proc.stderr[-1200:]}")
         log = proc.stderr
         duration = self._audio_duration(audio)
         silence_starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", log)]
@@ -1510,7 +1821,7 @@ class MusicImporter:
         logger = logging.getLogger("MusicImporter")
         logger.info("AUDIO DURATION PROBE | source=%s | command=%s", audio, shlex.join([self.ffmpeg, "-i", audio]))
         started = time.monotonic()
-        proc = subprocess.run([self.ffmpeg, "-i", audio], capture_output=True, text=True)
+        proc = self._run_cancellable_process([self.ffmpeg, "-i", audio], timeout=120)
         logger.info("AUDIO DURATION PROBE END | source=%s | exit=%s | elapsed=%.3f sec", audio, proc.returncode, time.monotonic() - started)
         if proc.stderr:
             logger.info("AUDIO DURATION PROBE STDERR (last 4000 chars):\n%s", proc.stderr[-4000:])
@@ -1526,7 +1837,7 @@ class MusicImporter:
         logger.info("SUBPROCESS START | timeout=%s | command=%s", timeout, shlex.join([str(x) for x in cmd]))
         started = time.monotonic()
         wall_started = time.time()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         self.current_process = proc
         try:
             while proc.poll() is None:
@@ -1590,6 +1901,23 @@ class MusicImporter:
             return
         self.root.destroy()
 
+    def _selected_task_action(self):
+        return {"拆分歌曲": "split", "拆分并转换": "split_convert", "格式转换": "convert"}.get(self.task_mode_var.get(), "convert")
+
+    def _on_task_mode_changed(self, event=None):
+        """Show only options that apply to the selected processing mode."""
+        if not hasattr(self, "separation_menu_button"):
+            return
+        if self.task_mode_var.get() == "格式转换":
+            self.separation_menu_button.pack(side="left", padx=(0, 8))
+        else:
+            self.separation_menu_button.pack_forget()
+            self.separate_vocals_var.set(False)
+        self._update_settings_summary()
+
+    def _start_selected_task(self):
+        self.start_work(self._selected_task_action())
+
     def start_work(self, action="convert"):
         if self.busy: return
         if not self.items:
@@ -1620,16 +1948,22 @@ class MusicImporter:
             lossless = {"ALAC", "FLAC", "WAV", "AIFF"}
             if any(P(self.items[i]["source"]).suffix.lower() in lossy for i in selected) and fmt in lossless:
                 if not messagebox.askyesno("有损转无损", "有损源转换为无损格式不会恢复音质，仍要继续？"): return
+        separate_vocals = bool(self.separate_vocals_var.get()) and convert_enabled and not split_enabled
+        if self.separate_vocals_var.get() and split_enabled:
+            messagebox.showinfo("人声 / 伴奏分离", "请将处理模式切换为“格式转换”后再启用人声 / 伴奏分离。")
+            return
         self.busy = True
         self.cancel_requested.clear()
         for button in self.action_buttons:
             button.configure(state="disabled")
+        self.task_mode_combo.configure(state="disabled")
+        self._set_demucs_menu_state("disabled")
         self.stop_button.configure(state="normal")
         self.progress.configure(maximum=len(selected), value=0)
         self.set_status("任务已启动…")
-        threading.Thread(target=self.work_worker, args=(selected, split_enabled, convert_enabled, fmt), daemon=True).start()
+        threading.Thread(target=self.work_worker, args=(selected, split_enabled, convert_enabled, fmt, separate_vocals), daemon=True).start()
 
-    def work_worker(self, selected, split_enabled, convert_enabled, fmt):
+    def work_worker(self, selected, split_enabled, convert_enabled, fmt, separate_vocals=False):
         successes = 0; failures = []; generated_files = []
         for n, idx in enumerate(selected, start=1):
             if self.cancel_requested.is_set(): break
@@ -1687,7 +2021,12 @@ class MusicImporter:
                     # Segment timestamps are relative to the selected first-track start.
                     boundaries = [float(t["end"]) - first_start for t in tracks[:-1]]
                     boundaries = [b for b in boundaries if b > 0]
-                    with tempfile.TemporaryDirectory(prefix="musicimporter_stage_") as stage_dir:
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    # Keep staging outside the output root (which may be Apple's
+                    # Automatically Add to Music folder) and on the same volume.
+                    staging_root = P(self.output_dir).expanduser().resolve().parent
+                    staging_root.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(prefix="musicimporter_stage_", dir=str(staging_root)) as stage_dir:
                         pattern = str(P(stage_dir) / f"segment_%03d.{ext}")
                         muxer = {"m4a":"mp4", "aiff":"aiff", "wav":"wav", "flac":"flac", "mp3":"mp3", "ogg":"ogg", "opus":"opus", "wv":"wv"}.get(ext, ext)
                         cmd = [self.ffmpeg, "-nostdin", "-y", "-ss", f"{first_start:.6f}", "-i", audio,
@@ -1724,19 +2063,37 @@ class MusicImporter:
                         # no new final files are published.
                         if self.cancel_requested.is_set():
                             raise InterruptedError("任务已取消")
-                        for staged_file, dest in final_paths:
-                            if self.cancel_requested.is_set():
-                                raise InterruptedError("任务已取消")
-                            staged_file.replace(dest)
-                            task_generated.append(str(dest))
+                        committed = []
+                        try:
+                            for staged_file, dest in final_paths:
+                                if self.cancel_requested.is_set():
+                                    raise InterruptedError("任务已取消")
+                                staged_file.replace(dest)
+                                committed.append(dest)
+                                task_generated.append(str(dest))
+                        except Exception:
+                            # Roll back files from this album if the commit is interrupted
+                            # or a rename fails midway, avoiding incomplete album output.
+                            for committed_path in committed:
+                                try: committed_path.unlink()
+                                except OSError: pass
+                            task_generated.clear()
+                            raise
                     generated_files.extend(task_generated)
                     self.root.after(0, lambda i=idx: self.items[i].update(status=f"拆分完成 ({mode})"))
                 else:
-                    # Standard format conversion: reuse existing conversion worker on selected items only.
-                    self.convert_single_item(item, fmt)
-                    if item.get('output'):
-                        generated_files.append(item['output'])
-                    self.root.after(0, lambda i=idx: self.items[i].update(status="转换完成"))
+                    if separate_vocals:
+                        stem_outputs = self.separate_and_convert_item(item, fmt)
+                        generated_files.extend(stem_outputs)
+                        result_status = f"分离并转换完成（{len(stem_outputs)} 个文件）"
+                    else:
+                        # Standard format conversion: reuse existing conversion worker on selected items only.
+                        item["conversion_warning"] = False
+                        self.convert_single_item(item, fmt)
+                        if item.get('output'):
+                            generated_files.append(item['output'])
+                        result_status = "转换完成（有警告）" if item.get("conversion_warning") else "转换完成"
+                    self.root.after(0, lambda i=idx, s=result_status: self.items[i].update(status=s))
                 successes += 1
             except InterruptedError:
                 self.root.after(0, lambda i=idx: self.items[i].update(status="已取消"))
@@ -1770,10 +2127,14 @@ class MusicImporter:
         def finish_work_ui():
             for button in self.action_buttons:
                 button.configure(state="normal")
+            self.task_mode_combo.configure(state="readonly")
+            self._set_demucs_menu_state("normal")
             self.stop_button.configure(state="disabled")
             msg=("任务已取消" if cancelled else "任务完成") + f"\n完成 {successes} 个任务 · 失败 {len(failures)}"
+            msg += f"\n生成文件：{len(generated_files)} 个"
             if generated_files and not cancelled:
-                msg += f"\n输出文件已保存到设置的目录。原文件匹配的歌词会随格式转换写入输出文件。"
+                msg += f"\n输出目录：{self.output_dir}"
+                msg += "\n原文件匹配的歌词会随格式转换写入输出文件。"
             msg += import_summary
             if failures: msg += "\n\n" + "\n".join(failures[:5])
             if not self.closing_requested:
@@ -1783,8 +2144,56 @@ class MusicImporter:
                 self.root.destroy()
         self.root.after(0, finish_work_ui)
 
+    def separate_and_convert_item(self, item, fmt):
+        """Run Demucs on one source, then encode both stems to the selected output format."""
+        import tempfile
+        src = str(item["source"])
+        source_path = P(src)
+        output_root = P(self.output_dir).expanduser()
+        output_root.mkdir(parents=True, exist_ok=True)
+        ext, codec = self._format_spec(fmt)
+        check = subprocess.run([sys.executable, "-m", "demucs", "--help"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=30)
+        if check.returncode != 0:
+            raise RuntimeError("当前 Python 环境尚未安装 Demucs。请先在工具菜单中安装 Demucs。")
+        with tempfile.TemporaryDirectory(prefix="musicimporter_stems_") as temp_dir:
+            self.set_status(f"AI 分离人声 / 伴奏：{source_path.name}（首次运行可能下载模型）")
+            cmd = [sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                   "-o", temp_dir, src]
+            proc = self._run_cancellable_process(cmd, timeout=12 * 60 * 60)
+            if proc.returncode != 0:
+                raise RuntimeError("Demucs 分离失败：\n" + (proc.stderr or proc.stdout or "未知错误")[-3000:])
+            stem_dir = P(temp_dir) / "htdemucs" / source_path.stem
+            stems = [("人声", stem_dir / "vocals.wav"), ("伴奏", stem_dir / "no_vocals.wav")]
+            missing = [label for label, path in stems if not path.is_file() or path.stat().st_size == 0]
+            if missing:
+                raise RuntimeError("Demucs 未生成完整结果：" + "、".join(missing))
+            outputs = []
+            base = safe_component(source_path.stem, "audio")
+            for label, stem in stems:
+                if self.cancel_requested.is_set():
+                    raise InterruptedError("任务已取消")
+                dest = output_root / f"{base} - {label}.{ext}"
+                if dest.exists():
+                    counter = 2
+                    while (output_root / f"{base} - {label} ({counter}).{ext}").exists():
+                        counter += 1
+                    dest = output_root / f"{base} - {label} ({counter}).{ext}"
+                self.set_status(f"正在转换{label}：{dest.name}")
+                ff_cmd = [self.ffmpeg, "-nostdin", "-y", "-i", str(stem), "-map", "0:a:0",
+                          "-map_metadata", "0", *codec, str(dest)]
+                encoded = self._run_cancellable_process(ff_cmd, timeout=6 * 60 * 60)
+                if encoded.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
+                    try:
+                        if dest.exists(): dest.unlink()
+                    except OSError:
+                        pass
+                    raise RuntimeError(f"{label}转换失败：\n{(encoded.stderr or '')[-1800:]}")
+                outputs.append(str(dest))
+            return outputs
+
     def _format_spec(self, fmt):
-        return {"ALAC":("m4a",["-c:a","alac"]),"FLAC":("flac",["-c:a","flac"]),
+        return {"ALAC":("m4a",["-c:a","alac","-ar","44100","-bits_per_raw_sample","16"]),"FLAC":("flac",["-c:a","flac"]),
             "WAV":("wav",["-c:a","pcm_s24le"]),"AIFF":("aiff",["-c:a","pcm_s24be"]),
             "MP3":("mp3",["-c:a","libmp3lame","-b:a","320k"]),"AAC":("m4a",["-c:a","aac","-b:a","256k"]),
             "Opus":("opus",["-c:a","libopus","-b:a","192k"])}[fmt]
@@ -1924,7 +2333,7 @@ class MusicImporter:
         if image_ext not in {".jpg", ".jpeg", ".png"}:
             temp_jpeg = P(output_path).with_name(P(output_path).stem + ".cover-normalized-temp.jpg")
             proc = subprocess.run([self.ffmpeg, "-nostdin", "-y", "-i", str(cover), "-frames:v", "1", str(temp_jpeg)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
             if proc.returncode != 0 or not temp_jpeg.exists() or not temp_jpeg.stat().st_size:
                 raise RuntimeError("封面图片格式无法转换为兼容格式：" + (proc.stderr[-1000:] if proc.stderr else "未知错误"))
             cover = temp_jpeg
@@ -1975,84 +2384,233 @@ class MusicImporter:
                 try: temp_jpeg.unlink()
                 except OSError: pass
 
+    def _validate_conversion_output(self, source_path, output_path):
+        """Decode the whole output and compare duration without treating recoverable decoder warnings as fatal."""
+        logger = logging.getLogger("MusicImporter")
+        output = P(output_path)
+        try:
+            if not output.is_file():
+                return False, "输出文件不存在", {}
+            stat = output.stat()
+            if stat.st_size <= 0:
+                return False, "输出文件为空", {"output_size": stat.st_size}
+        except OSError as exc:
+            return False, f"无法读取输出文件：{exc}", {}
+
+        # Do not use -xerror here. It converts recoverable frame-level decode
+        # warnings into a hard failure even when the complete audio is playable.
+        # The source conversion's exit code and stderr are recorded separately.
+        command = [
+            self.ffmpeg, "-nostdin", "-hide_banner", "-v", "error",
+            "-i", str(output), "-map", "0:a:0", "-f", "null", "-"
+        ]
+        started = time.monotonic()
+        try:
+            probe = self._run_cancellable_process(command, timeout=6 * 60 * 60)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.exception("OUTPUT VALIDATION PROCESS FAILED | output=%s", output)
+            return False, f"输出完整解码验证未能执行：{exc}", {"output_size": stat.st_size}
+
+        output_duration = _audio_duration_seconds(output)
+        source_duration = _audio_duration_seconds(source_path)
+        details = {
+            "output_size": stat.st_size,
+            "decode_returncode": probe.returncode,
+            "source_duration": source_duration,
+            "output_duration": output_duration,
+            "decode_stderr": probe.stderr or "",
+        }
+        logger.info(
+            "OUTPUT VALIDATION | source=%s | output=%s | size=%d | decode_exit=%s | "
+            "source_duration=%s | output_duration=%s | elapsed=%.3fs",
+            source_path, output, stat.st_size, probe.returncode, source_duration,
+            output_duration, time.monotonic() - started
+        )
+        if probe.stderr:
+            logger.info("OUTPUT VALIDATION STDERR (last 12000 chars):\n%s", probe.stderr[-12000:])
+
+        if output_duration is None or output_duration <= 0:
+            return False, "无法读取生成文件的有效音频时长", details
+
+        if source_duration is not None and source_duration > 0:
+            tolerance = max(2.0, source_duration * 0.01)
+            delta = abs(output_duration - source_duration)
+            details["duration_delta"] = delta
+            details["duration_tolerance"] = tolerance
+            if delta > tolerance:
+                return False, (
+                    f"输出时长异常：源文件 {source_duration:.2f}s，"
+                    f"输出文件 {output_duration:.2f}s（差值 {delta:.2f}s）"
+                ), details
+
+        # A non-zero decoder status accompanied by a valid, duration-matched
+        # audio stream is a warning, not an automatic failure. This is important
+        # for source files with isolated damaged frames that FFmpeg can recover.
+        details["decode_warning"] = probe.returncode != 0 or bool(probe.stderr.strip())
+        return True, "", details
+
     def convert_single_item(self, item, fmt):
-        src=item["source"]; tags=item["tags"]
+        """Convert into a private staging directory, validate/post-process, then atomically publish."""
+        import tempfile
+
+        src = item["source"]
+        tags = item["tags"]
         logger = logging.getLogger("MusicImporter")
         logger.info("CONVERSION REQUEST | format=%s | source=%s | tags=%s", fmt, src, tags)
         log_file_info("SOURCE", src)
-        ext,codec=self._format_spec(fmt)
-        out_dir=P(self.output_dir)/safe_component(tags.get("album"),"Unknown Album"); out_dir.mkdir(parents=True,exist_ok=True)
-        out=out_dir/(safe_component(tags.get("title"),P(src).stem)+"."+ext)
+        ext, codec = self._format_spec(fmt)
+        out_dir = P(self.output_dir) / safe_component(tags.get("album"), "Unknown Album")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        base_name = safe_component(tags.get("title"), P(src).stem)
+        out = out_dir / f"{base_name}.{ext}"
         if out.exists():
-            suffix=2
-            while (out_dir/(safe_component(tags.get("title"),P(src).stem)+f" ({suffix})."+ext)).exists(): suffix+=1
-            out=out_dir/(safe_component(tags.get("title"),P(src).stem)+f" ({suffix})."+ext)
-        art=item.get("artwork")
+            suffix = 2
+            while (out_dir / f"{base_name} ({suffix}).{ext}").exists():
+                suffix += 1
+            out = out_dir / f"{base_name} ({suffix}).{ext}"
+
+        art = item.get("artwork")
         embedded_temp_cover = None
         if not art:
             embedded_temp_cover = self.extract_embedded_artwork(src)
             art = embedded_temp_cover
-        embed_cover=bool(art and os.path.isfile(art) and ext in {"m4a", "flac", "mp3", "aiff", "wav", "opus", "ogg", "wv"})
-        logger.info("CONVERSION OPTIONS | target=%s | output=%s | output_format=%s | codec=%s | cover=%s | cover_embedded_after_audio_conversion=%s", fmt, out, ext, codec, art, embed_cover)
+        embed_cover = bool(
+            art and os.path.isfile(art)
+            and ext in {"m4a", "flac", "mp3", "aiff", "wav", "opus", "ogg", "wv"}
+        )
+        logger.info(
+            "CONVERSION OPTIONS | target=%s | final_output=%s | output_format=%s | "
+            "codec=%s | cover=%s | cover_embedded_after_audio_conversion=%s",
+            fmt, out, ext, codec, art, embed_cover
+        )
         if embed_cover:
             log_file_info("COVER INPUT", art)
-        # Convert audio only. Do NOT feed the artwork to FFmpeg as a looping video
-        # stream: that path encodes thousands of MJPEG frames and can make a song
-        # conversion take nearly its full playback duration.
-        cmd=[self.ffmpeg,"-nostdin","-y","-i",src,"-map","0:a:0",*codec,"-map_metadata","0"]
-        for key,val in [("title","title"),("artist","artist"),("album","album"),("album_artist","albumartist"),("date","date"),("genre","genre"),("track","tracknumber"),("disc","discnumber")]:
-            cmd += ["-metadata",f"{key}={tags.get(val,'')}"]
-        cmd.append(str(out))
-        # Lyrics are handled separately from FFmpeg metadata mapping because
-        # cross-container lyric-tag mapping can omit or alter text.
+
+        # Keep the staging directory outside the watched output directory. It is
+        # created under the same parent volume so os.replace() can publish the
+        # finished file atomically without exposing a partial file to Music.app.
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        # self.output_dir may itself be Apple's Automatically Add to Music
+        # watched folder, so staging must be a sibling of that root, not a child.
+        staging_root = P(self.output_dir).expanduser().resolve().parent
+        staging_root.mkdir(parents=True, exist_ok=True)
+        stage_dir = P(tempfile.mkdtemp(prefix=f".musicimporter-staging-{out_dir.name}-", dir=str(staging_root)))
+        staged_out = stage_dir / f"{base_name}.{ext}"
         lyrics = read_lyrics(src)
         logger.info("LYRICS SOURCE | source=%s | present=%s | chars=%d", src, bool(lyrics), len(lyrics))
         conversion_started = time.monotonic()
+        published = False
         try:
-            pr=self._run_cancellable_process(cmd, timeout=6*60*60)
-        except InterruptedError:
-            logger.warning("CONVERSION CANCELLED | source=%s | elapsed=%.3f sec", src, time.monotonic() - conversion_started)
+            cmd = [self.ffmpeg, "-nostdin", "-y", "-i", src, "-map", "0:a:0", *codec, "-map_metadata", "0"]
+            for key, val in [
+                ("title", "title"), ("artist", "artist"), ("album", "album"),
+                ("album_artist", "albumartist"), ("date", "date"), ("genre", "genre"),
+                ("track", "tracknumber"), ("disc", "discnumber")
+            ]:
+                cmd += ["-metadata", f"{key}={tags.get(val, '')}"]
+            cmd.append(str(staged_out))
+
             try:
-                if out.exists(): out.unlink()
-            except OSError: pass
+                pr = self._run_cancellable_process(cmd, timeout=6 * 60 * 60)
+            except InterruptedError:
+                logger.warning("CONVERSION CANCELLED | source=%s | elapsed=%.3f sec", src, time.monotonic() - conversion_started)
+                raise
+
+            log_file_info("STAGED OUTPUT AFTER FFMPEG", staged_out)
+            valid_output, validation_error, validation_details = self._validate_conversion_output(src, staged_out)
+            if not valid_output:
+                logger.error(
+                    "CONVERSION INVALID OUTPUT | source=%s | exit_code=%s | validation_error=%s | "
+                    "source_stderr=%s",
+                    src, pr.returncode, validation_error, (pr.stderr or "")[-12000:]
+                )
+                if self.cancel_requested.is_set():
+                    raise InterruptedError("任务已取消")
+                raise RuntimeError(
+                    validation_error
+                    + (f"\nFFmpeg 原始日志：\n{pr.stderr[-1200:]}" if pr.stderr else "")
+                )
+
+            source_warning = bool(
+                pr.returncode != 0
+                or re.search(
+                    r"invalid frame header|decode_frame\(\) failed|invalid data found|"
+                    r"error while decoding|invalid sync|corrupt|error",
+                    pr.stderr or "", flags=re.I
+                )
+            )
+            output_warning = bool(validation_details.get("decode_warning"))
+            item["conversion_warning"] = source_warning or output_warning
+            if item["conversion_warning"]:
+                logger.warning(
+                    "CONVERSION VALID WITH WARNING | source=%s | staged_output=%s | "
+                    "conversion_exit=%s | validation=%s | source_stderr=%s",
+                    src, staged_out, pr.returncode, validation_details, (pr.stderr or "")[-12000:]
+                )
+            else:
+                logger.info("CONVERSION OUTPUT VALIDATED | source=%s | output=%s | details=%s", src, staged_out, validation_details)
+
+            # Apply artwork and lyrics while the file is still outside the watched
+            # folder. Metadata write failures are non-fatal, but always logged.
+            if embed_cover:
+                try:
+                    self._embed_conversion_artwork(str(staged_out), art)
+                    logger.info("CONVERSION COVER EMBEDDED | output=%s | cover=%s", staged_out, art)
+                except Exception:
+                    logger.exception("CONVERSION COVER EMBEDDING FAILED | output=%s | cover=%s", staged_out, art)
+                    self.set_status(f"封面写入未完成：{P(out).name}（音频转换已完成）")
+            if lyrics:
+                try:
+                    wrote = write_lyrics(str(staged_out), lyrics)
+                    logger.info("LYRICS WRITE | output=%s | success=%s | chars=%d", staged_out, wrote, len(lyrics))
+                except Exception:
+                    logger.exception("LYRICS WRITE FAILED | output=%s", staged_out)
+
+            # Metadata edits should not change audio duration, but re-check file
+            # presence and duration immediately before publishing.
+            final_valid, final_error, final_details = self._validate_conversion_output(src, staged_out)
+            if not final_valid:
+                raise RuntimeError("后处理后输出校验失败：" + final_error)
+            if final_details.get("decode_warning"):
+                item["conversion_warning"] = True
+
+            if self.cancel_requested.is_set():
+                raise InterruptedError("任务已取消")
+
+            # Another process/user may have created the chosen name while this
+            # item was converting. Resolve collisions immediately before commit.
+            if out.exists():
+                suffix = 2
+                while (out_dir / f"{base_name} ({suffix}).{ext}").exists():
+                    suffix += 1
+                out = out_dir / f"{base_name} ({suffix}).{ext}"
+
+            os.replace(str(staged_out), str(out))
+            published = True
+            item["output"] = str(out)
+            logger.info(
+                "CONVERSION SUCCESS | source=%s | output=%s | warning=%s | "
+                "total_elapsed=%.3f sec",
+                src, out, item["conversion_warning"], time.monotonic() - conversion_started
+            )
+            log_file_info("OUTPUT", out)
+        finally:
             if embedded_temp_cover:
-                try: P(embedded_temp_cover).unlink()
-                except OSError: pass
-            raise
-        if pr.returncode != 0 or not out.exists() or not out.stat().st_size:
-            logger.error("CONVERSION INVALID OUTPUT | source=%s | exit_code=%s | output_exists=%s", src, pr.returncode, out.exists())
+                try:
+                    P(embedded_temp_cover).unlink(missing_ok=True)
+                except OSError:
+                    logger.exception("TEMP COVER CLEANUP FAILED | path=%s", embedded_temp_cover)
             try:
-                if out.exists(): out.unlink()
-            except OSError: pass
-            if embedded_temp_cover:
-                try: P(embedded_temp_cover).unlink()
-                except OSError: pass
-            if self.cancel_requested.is_set(): raise InterruptedError("任务已取消")
-            raise RuntimeError(pr.stderr[-600:])
-        # Embed artwork with Mutagen after audio conversion. This writes a single
-        # static cover image to the container/tag, rather than encoding image
-        # frames alongside the entire audio stream.
-        if embed_cover:
-            try:
-                self._embed_conversion_artwork(str(out), art)
-                logger.info("CONVERSION COVER EMBEDDED | output=%s | cover=%s", out, art)
-            except Exception:
-                logger.exception("CONVERSION COVER EMBEDDING FAILED | output=%s | cover=%s", out, art)
-                self.set_status(f"封面写入未完成：{P(out).name}（音频转换已完成）")
-        # Restore lyrics explicitly in the destination's native tag after FFmpeg.
-        # A lyric-write failure is logged but does not discard the converted audio.
-        if lyrics:
-            try:
-                wrote = write_lyrics(str(out), lyrics)
-                logger.info("LYRICS WRITE | output=%s | success=%s | chars=%d", out, wrote, len(lyrics))
-            except Exception:
-                logger.exception("LYRICS WRITE FAILED | output=%s", out)
-        if embedded_temp_cover:
-            try: P(embedded_temp_cover).unlink()
-            except OSError: pass
-        item["output"]=str(out)
-        logger.info("CONVERSION SUCCESS | source=%s | output=%s | total_elapsed=%.3f sec", src, out, time.monotonic() - conversion_started)
-        log_file_info("OUTPUT", out)
+                if stage_dir.exists():
+                    import shutil
+                    shutil.rmtree(stage_dir, ignore_errors=False)
+            except OSError:
+                logger.exception("STAGING DIRECTORY CLEANUP FAILED | path=%s", stage_dir)
+            if not published:
+                logger.info("CONVERSION NOT PUBLISHED | source=%s | staging=%s", src, stage_dir)
 
 
 
